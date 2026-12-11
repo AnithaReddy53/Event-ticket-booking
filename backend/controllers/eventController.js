@@ -10,6 +10,11 @@ const listUpcomingEvents = async (req, res) => {
   res.status(200).json({ success: true, ...result });
 };
 
+const searchEvents = async (req, res) => {
+  const result = await eventService.searchUpcomingEvents(req.query);
+  res.status(200).json({ success: true, ...result });
+};
+
 const getEventById = async (req, res) => {
   const event = await eventService.getEventById(req.params.id);
   res.status(200).json({ success: true, event });
@@ -36,6 +41,7 @@ const addSeats = async (req, res) => {
 module.exports = {
   createEvent,
   listUpcomingEvents,
+  searchEvents,
   getEventById,
   updateEvent,
   deleteEvent,

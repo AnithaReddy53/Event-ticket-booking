@@ -188,6 +188,7 @@ describe("event management APIs", () => {
       });
       expect(Event.find).toHaveBeenCalledTimes(1);
       expect(Event.find.mock.calls[0][0].eventDate.$gte).toBeInstanceOf(Date);
+      expect(query.sort).toHaveBeenCalledWith({ eventDate: 1, eventTime: 1 });
       expect(query.skip).toHaveBeenCalledWith(0);
       expect(query.limit).toHaveBeenCalledWith(5);
     });
@@ -197,6 +198,157 @@ describe("event management APIs", () => {
 
       expect(response.status).toBe(400);
       expect(response.body.message).toMatch(/pagination/i);
+    });
+  });
+
+  describe("GET /api/events/search", () => {
+    test("searches event names with a case-insensitive partial match", async () => {
+      const query = createFindQuery([existingEvent]);
+      Event.find.mockReturnValue(query);
+      Event.countDocuments.mockResolvedValue(1);
+
+      const response = await request(app).get(
+        "/api/events/search?eventName=conference"
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.body.events).toHaveLength(1);
+      const filter = Event.find.mock.calls[0][0];
+      expect(filter.eventName).toEqual({ $regex: "conference", $options: "i" });
+      expect(filter.eventDate.$gte).toBeInstanceOf(Date);
+    });
+
+    test("escapes regular expression characters in the event name", async () => {
+      Event.find.mockReturnValue(createFindQuery([]));
+      Event.countDocuments.mockResolvedValue(0);
+
+      const response = await request(app).get(
+        "/api/events/search?eventName=Jazz%20(2028)"
+      );
+
+      expect(response.status).toBe(200);
+      expect(Event.find.mock.calls[0][0].eventName.$regex).toBe(
+        "Jazz \\(2028\\)"
+      );
+    });
+
+    test("filters venues by a case-insensitive partial match", async () => {
+      Event.find.mockReturnValue(createFindQuery([existingEvent]));
+      Event.countDocuments.mockResolvedValue(1);
+
+      const response = await request(app).get(
+        "/api/events/search?venue=convention"
+      );
+
+      expect(response.status).toBe(200);
+      expect(Event.find.mock.calls[0][0].venue).toEqual({
+        $regex: "convention",
+        $options: "i",
+      });
+    });
+
+    test("filters by event category", async () => {
+      Event.find.mockReturnValue(createFindQuery([existingEvent]));
+      Event.countDocuments.mockResolvedValue(1);
+
+      const response = await request(app).get(
+        "/api/events/search?category=Conference"
+      );
+
+      expect(response.status).toBe(200);
+      expect(Event.find.mock.calls[0][0].category).toBe("Conference");
+    });
+
+    test("filters inclusively by date range", async () => {
+      Event.find.mockReturnValue(createFindQuery([existingEvent]));
+      Event.countDocuments.mockResolvedValue(1);
+
+      const response = await request(app).get(
+        "/api/events/search?startDate=2030-01-01&endDate=2030-01-31"
+      );
+
+      expect(response.status).toBe(200);
+      const dateFilter = Event.find.mock.calls[0][0].eventDate;
+      expect(dateFilter.$gte).toEqual(new Date("2030-01-01T00:00:00.000Z"));
+      expect(dateFilter.$lte).toEqual(new Date("2030-01-31T23:59:59.999Z"));
+    });
+
+    test("filters by minimum and maximum ticket price", async () => {
+      Event.find.mockReturnValue(createFindQuery([existingEvent]));
+      Event.countDocuments.mockResolvedValue(1);
+
+      const response = await request(app).get(
+        "/api/events/search?minPrice=100&maxPrice=750"
+      );
+
+      expect(response.status).toBe(200);
+      expect(Event.find.mock.calls[0][0].ticketPrice).toEqual({
+        $gte: 100,
+        $lte: 750,
+      });
+    });
+
+    test("combines name, venue, category, date, and price filters", async () => {
+      Event.find.mockReturnValue(createFindQuery([existingEvent]));
+      Event.countDocuments.mockResolvedValue(1);
+
+      const response = await request(app).get(
+        "/api/events/search?eventName=conference&venue=hall&category=Conference&startDate=2030-01-01&endDate=2030-01-31&minPrice=100&maxPrice=750"
+      );
+
+      expect(response.status).toBe(200);
+      expect(Event.find.mock.calls[0][0]).toMatchObject({
+        eventName: { $regex: "conference", $options: "i" },
+        venue: { $regex: "hall", $options: "i" },
+        category: "Conference",
+        ticketPrice: { $gte: 100, $lte: 750 },
+      });
+    });
+
+    test("returns an empty result when no events match", async () => {
+      Event.find.mockReturnValue(createFindQuery([]));
+      Event.countDocuments.mockResolvedValue(0);
+
+      const response = await request(app).get(
+        "/api/events/search?eventName=no-such-event"
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.body.events).toEqual([]);
+      expect(response.body.pagination.totalEvents).toBe(0);
+    });
+
+    test.each([
+      ["startDate=2030-02-30", /startDate/i],
+      ["startDate=2030-02-01&endDate=2030-01-31", /startDate.*endDate/i],
+      ["minPrice=-1", /minPrice/i],
+      ["minPrice=500&maxPrice=100", /minPrice.*maxPrice/i],
+      ["category=%24ne", /category/i],
+      ["unexpected=value", /unsupported/i],
+    ])("rejects invalid search parameters: %s", async (queryString, message) => {
+      const response = await request(app).get(
+        `/api/events/search?${queryString}`
+      );
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(message);
+      expect(Event.find).not.toHaveBeenCalled();
+    });
+
+    test("never searches events before the current UTC day", async () => {
+      Event.find.mockReturnValue(createFindQuery([]));
+      Event.countDocuments.mockResolvedValue(0);
+
+      const response = await request(app).get(
+        "/api/events/search?endDate=2020-01-01"
+      );
+
+      expect(response.status).toBe(200);
+      const lowerBound = Event.find.mock.calls[0][0].eventDate.$gte;
+      const now = new Date();
+      expect(lowerBound).toEqual(
+        new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+      );
     });
   });
 

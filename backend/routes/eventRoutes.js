@@ -9,6 +9,8 @@ router
   .get(eventController.listUpcomingEvents)
   .post(authenticate, authorize("admin"), eventController.createEvent);
 
+router.get("/search", eventController.searchEvents);
+
 router
   .route("/:id")
   .get(eventController.getEventById)

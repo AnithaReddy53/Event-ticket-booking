@@ -14,6 +14,17 @@ const CREATE_FIELDS = [
   "totalSeats",
 ];
 const MAX_PAGE_SIZE = 100;
+const SEARCH_QUERY_FIELDS = new Set([
+  "eventName",
+  "venue",
+  "category",
+  "startDate",
+  "endDate",
+  "minPrice",
+  "maxPrice",
+  "page",
+  "limit",
+]);
 
 const createEventError = (statusCode, message) =>
   Object.assign(new Error(message), { statusCode });
@@ -199,7 +210,7 @@ const parsePaginationValue = (value, defaultValue) => {
   return parsed;
 };
 
-const listUpcomingEvents = async (query) => {
+const getPagination = (query) => {
   const page = parsePaginationValue(query.page, 1);
   const limit = parsePaginationValue(query.limit, 10);
 
@@ -210,16 +221,23 @@ const listUpcomingEvents = async (query) => {
     );
   }
 
-  const now = new Date();
-  const today = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
-  );
-  const filter = { eventDate: { $gte: today } };
   const skip = (page - 1) * limit;
   if (!Number.isSafeInteger(skip)) {
     throw createEventError(400, "Requested page is too large");
   }
 
+  return { page, limit, skip };
+};
+
+const todayUtc = () => {
+  const now = new Date();
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+  );
+};
+
+const findEvents = async (filter, query) => {
+  const { page, limit, skip } = getPagination(query);
   const [events, totalEvents] = await Promise.all([
     Event.find(filter)
       .sort({ eventDate: 1, eventTime: 1 })
@@ -238,6 +256,132 @@ const listUpcomingEvents = async (query) => {
     },
   };
 };
+
+const parseSearchDate = (value, fieldName) => {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw createEventError(400, `${fieldName} must use YYYY-MM-DD format`);
+  }
+
+  const date = new Date(`${value}T00:00:00.000Z`);
+  if (date.toISOString().slice(0, 10) !== value) {
+    throw createEventError(400, `${fieldName} must be a valid calendar date`);
+  }
+
+  return date;
+};
+
+const parsePrice = (value, fieldName) => {
+  if (
+    typeof value !== "string" ||
+    !/^\d+(?:\.\d+)?$/.test(value) ||
+    !Number.isFinite(Number(value))
+  ) {
+    throw createEventError(400, `${fieldName} must be a non-negative number`);
+  }
+
+  return Number(value);
+};
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const buildEventSearchFilter = (query) => {
+  const unsupportedField = Object.keys(query).find(
+    (field) => !SEARCH_QUERY_FIELDS.has(field)
+  );
+  if (unsupportedField) {
+    throw createEventError(400, `Unsupported search parameter: ${unsupportedField}`);
+  }
+
+  const filter = {
+    eventDate: { $gte: todayUtc() },
+  };
+
+  if (query.eventName !== undefined) {
+    if (
+      typeof query.eventName !== "string" ||
+      !query.eventName.trim() ||
+      query.eventName.trim().length > 150
+    ) {
+      throw createEventError(
+        400,
+        "eventName must be a non-empty string of at most 150 characters"
+      );
+    }
+    filter.eventName = {
+      $regex: escapeRegex(query.eventName.trim()),
+      $options: "i",
+    };
+  }
+
+  if (query.venue !== undefined) {
+    if (
+      typeof query.venue !== "string" ||
+      !query.venue.trim() ||
+      query.venue.trim().length > 200
+    ) {
+      throw createEventError(
+        400,
+        "venue must be a non-empty string of at most 200 characters"
+      );
+    }
+    filter.venue = {
+      $regex: escapeRegex(query.venue.trim()),
+      $options: "i",
+    };
+  }
+
+  if (query.category !== undefined) {
+    if (!CATEGORIES.includes(query.category)) {
+      throw createEventError(
+        400,
+        `category must be one of: ${CATEGORIES.join(", ")}`
+      );
+    }
+    filter.category = query.category;
+  }
+
+  let startDate;
+  let endDate;
+  if (query.startDate !== undefined) {
+    startDate = parseSearchDate(query.startDate, "startDate");
+    if (startDate > filter.eventDate.$gte) {
+      filter.eventDate.$gte = startDate;
+    }
+  }
+  if (query.endDate !== undefined) {
+    endDate = parseSearchDate(query.endDate, "endDate");
+    filter.eventDate.$lte = new Date(endDate.getTime() + 86400000 - 1);
+  }
+  if (startDate && endDate && startDate > endDate) {
+    throw createEventError(400, "startDate must be on or before endDate");
+  }
+
+  const prices = {};
+  if (query.minPrice !== undefined) {
+    prices.$gte = parsePrice(query.minPrice, "minPrice");
+  }
+  if (query.maxPrice !== undefined) {
+    prices.$lte = parsePrice(query.maxPrice, "maxPrice");
+  }
+  if (
+    prices.$gte !== undefined &&
+    prices.$lte !== undefined &&
+    prices.$gte > prices.$lte
+  ) {
+    throw createEventError(400, "minPrice must be less than or equal to maxPrice");
+  }
+  if (Object.keys(prices).length > 0) {
+    filter.ticketPrice = prices;
+  }
+
+  return filter;
+};
+
+const listUpcomingEvents = async (query) =>
+  findEvents({ eventDate: { $gte: todayUtc() } }, query);
+
+const searchUpcomingEvents = async (query) =>
+  findEvents(buildEventSearchFilter(query), query);
 
 const getEventById = async (id) => {
   validateEventId(id);
@@ -351,6 +495,7 @@ const addSeats = async (id, seats) => {
 module.exports = {
   createEvent,
   listUpcomingEvents,
+  searchUpcomingEvents,
   getEventById,
   updateEvent,
   deleteEvent,
