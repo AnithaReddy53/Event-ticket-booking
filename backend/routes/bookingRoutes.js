@@ -11,4 +11,11 @@ router.get(
   bookingController.getMyBookings
 );
 
+router.post(
+  "/:id/cancel",
+  authenticate,
+  authorize("customer"),
+  bookingController.cancelBooking
+);
+
 module.exports = router;

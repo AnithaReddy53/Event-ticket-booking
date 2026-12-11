@@ -1,7 +1,8 @@
 const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Booking = require("../models/Booking");
-const { getUtcStartOfToday } = require("../utils/dateUtils");
+const { getUtcEventStart, getUtcStartOfToday } = require("../utils/dateUtils");
+const { runMongoTransaction } = require("../utils/mongoTransactions");
 
 const createBookingError = (statusCode, message, cause) => {
   const error = Object.assign(new Error(message), { statusCode });
@@ -11,17 +12,14 @@ const createBookingError = (statusCode, message, cause) => {
   return error;
 };
 
-const isTransactionUnavailable = (error) =>
-  (error.code === 20 &&
-    /transaction numbers are only allowed/i.test(error.message || "")) ||
-  /transactions are not supported by this deployment/i.test(
-    error.message || ""
-  );
+const validateId = (id, resourceName) => {
+  if (!mongoose.isValidObjectId(id)) {
+    throw createBookingError(400, `A valid ${resourceName} ID is required`);
+  }
+};
 
 const validateBookingRequest = (eventId, tickets) => {
-  if (!mongoose.isValidObjectId(eventId)) {
-    throw createBookingError(400, "A valid event ID is required");
-  }
+  validateId(eventId, "event");
   if (!Number.isSafeInteger(tickets) || tickets < 1) {
     throw createBookingError(400, "Tickets must be a positive whole number");
   }
@@ -72,43 +70,6 @@ const createBookingRecord = (userId, event, tickets) => ({
   status: "confirmed",
 });
 
-const runTransactionalBooking = async (eventId, userId, tickets) => {
-  let session;
-  try {
-    session = await mongoose.startSession();
-  } catch (error) {
-    if (isTransactionUnavailable(error)) {
-      return { supported: false };
-    }
-    throw error;
-  }
-
-  let booking;
-  let transactionUnavailable = false;
-  try {
-    await session.withTransaction(async () => {
-      const event = await reserveSeats(eventId, tickets, session);
-      const [createdBooking] = await Booking.create(
-        [createBookingRecord(userId, event, tickets)],
-        { session }
-      );
-      booking = createdBooking;
-    });
-  } catch (error) {
-    if (isTransactionUnavailable(error)) {
-      transactionUnavailable = true;
-    } else {
-      throw error;
-    }
-  } finally {
-    await session.endSession();
-  }
-
-  return transactionUnavailable
-    ? { supported: false }
-    : { supported: true, booking };
-};
-
 const runBookingWithCompensation = async (eventId, userId, tickets) => {
   const event = await reserveSeats(eventId, tickets);
 
@@ -146,9 +107,16 @@ const bookTickets = async (eventId, userId, tickets) => {
   validateBookingRequest(eventId, tickets);
 
   try {
-    const result = await runTransactionalBooking(eventId, userId, tickets);
+    const result = await runMongoTransaction(async (session) => {
+      const event = await reserveSeats(eventId, tickets, session);
+      const [booking] = await Booking.create(
+        [createBookingRecord(userId, event, tickets)],
+        { session }
+      );
+      return booking;
+    });
     if (result.supported) {
-      return result.booking;
+      return result.result;
     }
 
     return await runBookingWithCompensation(eventId, userId, tickets);
@@ -172,4 +140,165 @@ const getCustomerBookings = async (userId) =>
     )
     .sort({ bookingDate: -1 });
 
-module.exports = { bookTickets, getCustomerBookings };
+const loadCancellableBooking = async (bookingId, userId, session) => {
+  const booking = session
+    ? await Booking.findById(bookingId, null, { session })
+    : await Booking.findById(bookingId);
+
+  if (!booking) {
+    throw createBookingError(404, "Booking not found");
+  }
+  if (String(booking.user?._id || booking.user) !== String(userId)) {
+    throw createBookingError(403, "You can only cancel your own bookings");
+  }
+  if (booking.status !== "confirmed") {
+    throw createBookingError(409, "Booking is already cancelled");
+  }
+
+  const eventId = booking.event?._id || booking.event;
+  const event = session
+    ? await Event.findById(eventId, null, { session })
+    : await Event.findById(eventId);
+
+  if (!event) {
+    throw createBookingError(404, "The booked event no longer exists");
+  }
+
+  const eventStart = getUtcEventStart(event);
+  if (!eventStart) {
+    throw createBookingError(500, "The event has an invalid date or time");
+  }
+  if (eventStart <= new Date()) {
+    throw createBookingError(409, "The event has already started");
+  }
+
+  return { booking, event };
+};
+
+const restoreEventSeats = async (eventId, tickets, session) => {
+  const filter = {
+    _id: eventId,
+    $expr: {
+      $lte: [{ $add: ["$availableSeats", tickets] }, "$totalSeats"],
+    },
+  };
+  const options = { new: true };
+  if (session) {
+    options.session = session;
+  }
+
+  return Event.findOneAndUpdate(
+    filter,
+    { $inc: { availableSeats: tickets } },
+    options
+  );
+};
+
+const cancelWithinTransaction = async (bookingId, userId, session) => {
+  const { booking, event } = await loadCancellableBooking(
+    bookingId,
+    userId,
+    session
+  );
+
+  const cancelledBooking = await Booking.findOneAndUpdate(
+    { _id: bookingId, user: userId, status: "confirmed" },
+    { $set: { status: "cancelled" } },
+    { new: true, session }
+  );
+  if (!cancelledBooking) {
+    throw createBookingError(409, "Booking is no longer confirmed");
+  }
+
+  const restoredEvent = await restoreEventSeats(
+    event._id,
+    booking.tickets,
+    session
+  );
+  if (!restoredEvent) {
+    throw createBookingError(
+      409,
+      "Restoring these tickets would exceed the event's total capacity"
+    );
+  }
+
+  return cancelledBooking;
+};
+
+const rollbackCancellation = async (bookingId, userId) => {
+  const rollback = await Booking.updateOne(
+    { _id: bookingId, user: userId, status: "cancelled" },
+    { $set: { status: "confirmed" } }
+  );
+
+  if (!rollback || rollback.matchedCount !== 1) {
+    throw new Error("Could not restore the booking's confirmed status");
+  }
+};
+
+const cancelWithCompensation = async (bookingId, userId) => {
+  const { booking, event } = await loadCancellableBooking(bookingId, userId);
+  const cancelledBooking = await Booking.findOneAndUpdate(
+    { _id: bookingId, user: userId, status: "confirmed" },
+    { $set: { status: "cancelled" } },
+    { new: true }
+  );
+  if (!cancelledBooking) {
+    throw createBookingError(409, "Booking is no longer confirmed");
+  }
+
+  try {
+    const restoredEvent = await restoreEventSeats(event._id, booking.tickets);
+    if (!restoredEvent) {
+      throw createBookingError(
+        409,
+        "Restoring these tickets would exceed the event's total capacity"
+      );
+    }
+    return cancelledBooking;
+  } catch (restorationError) {
+    try {
+      await rollbackCancellation(bookingId, userId);
+    } catch (rollbackError) {
+      throw createBookingError(
+        500,
+        "Cancellation failed and the booking status could not be restored",
+        { restorationError, rollbackError }
+      );
+    }
+
+    if (restorationError.statusCode) {
+      throw restorationError;
+    }
+    throw createBookingError(
+      500,
+      "Cancellation could not be completed; the booking remains confirmed",
+      restorationError
+    );
+  }
+};
+
+const cancelBooking = async (bookingId, userId) => {
+  validateId(bookingId, "booking");
+
+  try {
+    const result = await runMongoTransaction((session) =>
+      cancelWithinTransaction(bookingId, userId, session)
+    );
+    if (result.supported) {
+      return result.result;
+    }
+    return await cancelWithCompensation(bookingId, userId);
+  } catch (error) {
+    if (error.statusCode) {
+      throw error;
+    }
+    throw createBookingError(
+      500,
+      "Cancellation could not be completed; no changes were committed",
+      error
+    );
+  }
+};
+
+module.exports = { bookTickets, getCustomerBookings, cancelBooking };

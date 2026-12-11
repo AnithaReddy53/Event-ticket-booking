@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const request = require("supertest");
 const jwt = require("jsonwebtoken");
+const { getUtcEventStart } = require("../utils/dateUtils");
 
 jest.mock("../models/Event", () => ({
   findOneAndUpdate: jest.fn(),
@@ -11,6 +12,9 @@ jest.mock("../models/Event", () => ({
 jest.mock("../models/Booking", () => ({
   create: jest.fn(),
   find: jest.fn(),
+  findById: jest.fn(),
+  findOneAndUpdate: jest.fn(),
+  updateOne: jest.fn(),
 }));
 
 jest.mock("../models/User", () => ({
@@ -28,6 +32,7 @@ const customerId = "507f1f77bcf86cd799439011";
 const adminId = "507f1f77bcf86cd799439012";
 const eventId = "507f1f77bcf86cd799439013";
 const bookingId = "507f1f77bcf86cd799439014";
+const otherCustomerId = "507f1f77bcf86cd799439015";
 
 const tokenFor = (id, role) =>
   jwt.sign({ sub: id, role }, process.env.JWT_SECRET);
@@ -44,6 +49,17 @@ const upcomingEvent = {
   ticketPrice: 500,
   totalSeats: 10,
   availableSeats: 10,
+};
+
+const confirmedBooking = {
+  _id: bookingId,
+  user: customerId,
+  event: eventId,
+  tickets: 2,
+  ticketPriceAtBooking: 500,
+  totalPrice: 1000,
+  bookingDate: new Date("2030-01-01T00:00:00.000Z"),
+  status: "confirmed",
 };
 
 const createSession = () => ({
@@ -78,13 +94,28 @@ describe("ticket booking APIs", () => {
       ...upcomingEvent,
       availableSeats: 8,
     });
+    Event.findById.mockResolvedValue(upcomingEvent);
     Booking.create.mockImplementation(async ([booking]) => [
       { _id: bookingId, ...booking },
     ]);
+    Booking.findById.mockResolvedValue(confirmedBooking);
+    Booking.findOneAndUpdate.mockResolvedValue({
+      ...confirmedBooking,
+      status: "cancelled",
+    });
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  test("interprets event time as India Standard Time", () => {
+    expect(
+      getUtcEventStart({
+        eventDate: new Date("2030-05-15T00:00:00.000Z"),
+        eventTime: "19:00",
+      })
+    ).toEqual(new Date("2030-05-15T13:30:00.000Z"));
   });
 
   describe("POST /api/events/:id/book", () => {
@@ -405,6 +436,270 @@ describe("ticket booking APIs", () => {
       expect(unauthenticated.status).toBe(401);
       expect(adminResponse.status).toBe(403);
       expect(Booking.find).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("POST /api/bookings/:id/cancel", () => {
+    test("cancels the confirmed booking and restores its ticket quantity", async () => {
+      Event.findOneAndUpdate.mockResolvedValue({
+        ...upcomingEvent,
+        availableSeats: 10,
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({
+        success: true,
+        message: "Booking cancelled successfully",
+        booking: { _id: bookingId, status: "cancelled", tickets: 2 },
+      });
+      expect(Booking.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: bookingId, user: customerId, status: "confirmed" },
+        { $set: { status: "cancelled" } },
+        { new: true, session }
+      );
+      expect(Event.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: eventId,
+          $expr: {
+            $lte: [
+              { $add: ["$availableSeats", 2] },
+              "$totalSeats",
+            ],
+          },
+        },
+        { $inc: { availableSeats: 2 } },
+        { new: true, session }
+      );
+    });
+
+    test("requires authentication", async () => {
+      const response = await request(app).post(
+        `/api/bookings/${bookingId}/cancel`
+      );
+
+      expect(response.status).toBe(401);
+      expect(Booking.findById).not.toHaveBeenCalled();
+    });
+
+    test("rejects an invalid booking ID", async () => {
+      const response = await request(app)
+        .post("/api/bookings/not-an-id/cancel")
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(/booking id/i);
+      expect(Booking.findById).not.toHaveBeenCalled();
+    });
+
+    test("returns not found for a missing booking", async () => {
+      Booking.findById.mockResolvedValue(null);
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(404);
+      expect(Event.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    test("forbids another customer from cancelling the booking", async () => {
+      Booking.findById.mockResolvedValue({
+        ...confirmedBooking,
+        user: otherCustomerId,
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(403);
+      expect(Booking.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(Event.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    test("rejects a booking that is already cancelled", async () => {
+      Booking.findById.mockResolvedValue({
+        ...confirmedBooking,
+        status: "cancelled",
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(409);
+      expect(response.body.message).toMatch(/already cancelled/i);
+      expect(Event.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    test("rejects cancellation after the event has started", async () => {
+      Event.findById.mockResolvedValue({
+        ...upcomingEvent,
+        eventDate: new Date("2020-05-15T00:00:00.000Z"),
+        eventTime: "19:00",
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(409);
+      expect(response.body.message).toMatch(/event has already started/i);
+      expect(Booking.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    test("does not restore seats beyond the event's total capacity", async () => {
+      Event.findOneAndUpdate.mockResolvedValue(null);
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(409);
+      expect(response.body.message).toMatch(/capacity/i);
+      expect(Event.findOneAndUpdate).toHaveBeenCalled();
+    });
+
+    test("a repeated cancellation restores seats only once", async () => {
+      let bookingStatus = "confirmed";
+      let availableSeats = 8;
+      Booking.findById.mockImplementation(async () => ({
+        ...confirmedBooking,
+        status: bookingStatus,
+      }));
+      Booking.findOneAndUpdate.mockImplementation(async () => {
+        if (bookingStatus !== "confirmed") {
+          return null;
+        }
+        bookingStatus = "cancelled";
+        return { ...confirmedBooking, status: bookingStatus };
+      });
+      Event.findOneAndUpdate.mockImplementation(async (filter, update) => {
+        availableSeats += update.$inc.availableSeats;
+        return { ...upcomingEvent, availableSeats };
+      });
+
+      const firstResponse = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+      const secondResponse = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(firstResponse.status).toBe(200);
+      expect(secondResponse.status).toBe(409);
+      expect(availableSeats).toBe(10);
+      expect(Event.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    test("concurrent cancellation requests restore seats at most once", async () => {
+      let bookingStatus = "confirmed";
+      let availableSeats = 8;
+      Booking.findById.mockImplementation(async () => ({
+        ...confirmedBooking,
+        status: bookingStatus,
+      }));
+      Booking.findOneAndUpdate.mockImplementation(async () => {
+        if (bookingStatus !== "confirmed") {
+          return null;
+        }
+        bookingStatus = "cancelled";
+        return { ...confirmedBooking, status: bookingStatus };
+      });
+      Event.findOneAndUpdate.mockImplementation(async (filter, update) => {
+        availableSeats += update.$inc.availableSeats;
+        return { ...upcomingEvent, availableSeats };
+      });
+      mongoose.startSession.mockImplementation(async () => createSession());
+
+      const responses = await Promise.all([
+        request(app)
+          .post(`/api/bookings/${bookingId}/cancel`)
+          .set("Authorization", `Bearer ${customerToken}`),
+        request(app)
+          .post(`/api/bookings/${bookingId}/cancel`)
+          .set("Authorization", `Bearer ${customerToken}`),
+      ]);
+
+      expect(responses.map((response) => response.status).sort()).toEqual([
+        200, 409,
+      ]);
+      expect(availableSeats).toBe(10);
+      expect(Event.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    test("rolls back cancellation status if seat restoration fails", async () => {
+      session.withTransaction.mockRejectedValue({
+        code: 20,
+        message:
+          "Transaction numbers are only allowed on a replica set member or mongos",
+      });
+      let bookingStatus = "confirmed";
+      let availableSeats = 8;
+      Booking.findById.mockImplementation(async () => ({
+        ...confirmedBooking,
+        status: bookingStatus,
+      }));
+      Booking.findOneAndUpdate.mockImplementation(async () => {
+        bookingStatus = "cancelled";
+        return { ...confirmedBooking, status: bookingStatus };
+      });
+      Event.findOneAndUpdate.mockRejectedValue(
+        new Error("Seat update failed")
+      );
+      Booking.updateOne.mockImplementation(async () => {
+        bookingStatus = "confirmed";
+        return { matchedCount: 1 };
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(500);
+      expect(bookingStatus).toBe("confirmed");
+      expect(availableSeats).toBe(8);
+      expect(Booking.updateOne).toHaveBeenCalledWith(
+        { _id: bookingId, user: customerId, status: "cancelled" },
+        { $set: { status: "confirmed" } }
+      );
+    });
+
+    test("uses the compensating flow when transactions are unavailable", async () => {
+      session.withTransaction.mockRejectedValue({
+        code: 20,
+        message:
+          "Transaction numbers are only allowed on a replica set member or mongos",
+      });
+      Event.findOneAndUpdate.mockResolvedValue({
+        ...upcomingEvent,
+        availableSeats: 10,
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(200);
+      expect(response.body.booking.status).toBe("cancelled");
+      expect(Booking.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: bookingId, user: customerId, status: "confirmed" },
+        { $set: { status: "cancelled" } },
+        { new: true }
+      );
+    });
+
+    test("forbids admins from cancelling customer bookings", async () => {
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${adminToken}`);
+
+      expect(response.status).toBe(403);
+      expect(Booking.findById).not.toHaveBeenCalled();
     });
   });
 });
