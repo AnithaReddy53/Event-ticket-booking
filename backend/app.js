@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const authRoutes = require("./routes/authRoutes");
 
 const app = express();
 
@@ -14,6 +15,8 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+app.use("/api/auth", authRoutes);
+
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -22,8 +25,11 @@ app.use((req, res) => {
 });
 
 app.use((error, req, res, next) => {
-  console.error(error);
-  res.status(error.statusCode || 500).json({
+  const statusCode = error.statusCode || 500;
+  if (statusCode >= 500) {
+    console.error(error);
+  }
+  res.status(statusCode).json({
     success: false,
     message: error.message || "Internal server error",
   });
