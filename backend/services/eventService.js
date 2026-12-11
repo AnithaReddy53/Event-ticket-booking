@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Booking = require("../models/Booking");
+const { getUtcStartOfToday } = require("../utils/dateUtils");
 
 const CATEGORIES = ["Concert", "Conference", "Sports", "Theatre"];
 const CREATE_FIELDS = [
@@ -229,13 +230,6 @@ const getPagination = (query) => {
   return { page, limit, skip };
 };
 
-const todayUtc = () => {
-  const now = new Date();
-  return new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
-  );
-};
-
 const findEvents = async (filter, query) => {
   const { page, limit, skip } = getPagination(query);
   const [events, totalEvents] = await Promise.all([
@@ -293,7 +287,7 @@ const buildEventSearchFilter = (query) => {
   }
 
   const filter = {
-    eventDate: { $gte: todayUtc() },
+    eventDate: { $gte: getUtcStartOfToday() },
   };
 
   if (query.eventName !== undefined) {
@@ -378,7 +372,7 @@ const buildEventSearchFilter = (query) => {
 };
 
 const listUpcomingEvents = async (query) =>
-  findEvents({ eventDate: { $gte: todayUtc() } }, query);
+  findEvents({ eventDate: { $gte: getUtcStartOfToday() } }, query);
 
 const searchUpcomingEvents = async (query) =>
   findEvents(buildEventSearchFilter(query), query);
