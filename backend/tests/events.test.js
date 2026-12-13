@@ -144,6 +144,59 @@ describe("event management APIs", () => {
       expect(Event.create).not.toHaveBeenCalled();
     });
 
+    test.each([
+      ["a past date", "2030-05-14", "23:59"],
+      ["an earlier time today", "2030-05-15", "13:59"],
+      ["the exact start time", "2030-05-15", "14:00"],
+    ])("rejects event starts at or before now for %s", async (_label, eventDate, eventTime) => {
+      Event.create.mockImplementation(async (event) => ({
+        _id: eventId,
+        ...event,
+      }));
+      const clock = jest
+        .spyOn(Date, "now")
+        .mockReturnValue(new Date("2030-05-15T08:30:00.000Z").getTime());
+
+      try {
+        const response = await request(app)
+          .post("/api/events")
+          .set("Authorization", `Bearer ${adminToken}`)
+          .send({ ...eventInput, eventDate, eventTime });
+
+        expect(response.status).toBe(400);
+        expect(response.body.message).toMatch(/future/i);
+        expect(Event.create).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    test("allows an event later today in Asia/Kolkata", async () => {
+      Event.create.mockImplementation(async (event) => ({
+        _id: eventId,
+        ...event,
+      }));
+      const clock = jest
+        .spyOn(Date, "now")
+        .mockReturnValue(new Date("2030-05-15T08:30:00.000Z").getTime());
+
+      try {
+        const response = await request(app)
+          .post("/api/events")
+          .set("Authorization", `Bearer ${adminToken}`)
+          .send({
+            ...eventInput,
+            eventDate: "2030-05-15",
+            eventTime: "14:01",
+          });
+
+        expect(response.status).toBe(201);
+        expect(Event.create).toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
     test("rejects an inconsistent available seat count on creation", async () => {
       const response = await request(app)
         .post("/api/events")
@@ -191,6 +244,27 @@ describe("event management APIs", () => {
       expect(query.sort).toHaveBeenCalledWith({ eventDate: 1, eventTime: 1 });
       expect(query.skip).toHaveBeenCalledWith(0);
       expect(query.limit).toHaveBeenCalledWith(5);
+    });
+
+    test("excludes events that have already started today", async () => {
+      Event.find.mockReturnValue(createFindQuery([]));
+      Event.countDocuments.mockResolvedValue(0);
+
+      jest.useFakeTimers().setSystemTime(new Date("2030-05-15T08:30:00.000Z"));
+      try {
+        const response = await request(app).get("/api/events");
+
+        expect(response.status).toBe(200);
+        expect(Event.find.mock.calls[0][0].$or).toEqual([
+          { eventDate: { $gt: new Date("2030-05-15T00:00:00.000Z") } },
+          {
+            eventDate: new Date("2030-05-15T00:00:00.000Z"),
+            eventTime: { $gt: "14:00" },
+          },
+        ]);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     test("rejects invalid pagination values", async () => {
@@ -270,7 +344,7 @@ describe("event management APIs", () => {
       expect(response.status).toBe(200);
       const dateFilter = Event.find.mock.calls[0][0].eventDate;
       expect(dateFilter.$gte).toEqual(new Date("2030-01-01T00:00:00.000Z"));
-      expect(dateFilter.$lte).toEqual(new Date("2030-01-31T23:59:59.999Z"));
+      expect(dateFilter.$lt).toEqual(new Date("2030-02-01T00:00:00.000Z"));
     });
 
     test("filters by minimum and maximum ticket price", async () => {
@@ -335,20 +409,28 @@ describe("event management APIs", () => {
       expect(Event.find).not.toHaveBeenCalled();
     });
 
-    test("never searches events before the current UTC day", async () => {
+    test("uses the Asia/Kolkata date and time for the upcoming cutoff", async () => {
       Event.find.mockReturnValue(createFindQuery([]));
       Event.countDocuments.mockResolvedValue(0);
 
-      const response = await request(app).get(
-        "/api/events/search?endDate=2020-01-01"
-      );
+      jest.useFakeTimers().setSystemTime(new Date("2030-05-15T08:30:00.000Z"));
+      try {
+        const response = await request(app).get("/api/events/search");
 
-      expect(response.status).toBe(200);
-      const lowerBound = Event.find.mock.calls[0][0].eventDate.$gte;
-      const now = new Date();
-      expect(lowerBound).toEqual(
-        new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
-      );
+        expect(response.status).toBe(200);
+        expect(Event.find.mock.calls[0][0]).toMatchObject({
+          eventDate: { $gte: new Date("2030-05-15T00:00:00.000Z") },
+          $or: [
+            { eventDate: { $gt: new Date("2030-05-15T00:00:00.000Z") } },
+            {
+              eventDate: new Date("2030-05-15T00:00:00.000Z"),
+              eventTime: { $gt: "14:00" },
+            },
+          ],
+        });
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 

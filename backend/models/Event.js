@@ -56,6 +56,4 @@ const eventSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-eventSchema.index({ eventCode: 1 }, { unique: true });
-
 module.exports = mongoose.model("Event", eventSchema);

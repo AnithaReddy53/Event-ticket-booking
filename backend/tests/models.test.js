@@ -36,6 +36,17 @@ describe("database models", () => {
     expect(event.availableSeats).toBe(100);
   });
 
+  test("Event declares exactly one unique eventCode index", () => {
+    const Event = require("../models/Event");
+    const uniqueEventCodeIndexes = Event.schema
+      .indexes()
+      .filter(
+        ([fields, options]) => fields.eventCode === 1 && options.unique === true
+      );
+
+    expect(uniqueEventCodeIndexes).toHaveLength(1);
+  });
+
   test("Booking stores the required references and ticket information", async () => {
     const Booking = require("../models/Booking");
     const booking = new Booking({

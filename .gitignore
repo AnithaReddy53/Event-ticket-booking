@@ -1,5 +1,26 @@
+# node_modules/
+# .env
+# coverage/
+# dist/
+# .DS_Store
+
+# Dependencies
 node_modules/
+
+# Environment variables and secrets
 .env
-coverage/
+.env.*
+!.env.example
+
+# Build output
 dist/
+coverage/
+build/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Operating system files
 .DS_Store
+Thumbs.db

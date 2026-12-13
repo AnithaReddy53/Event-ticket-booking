@@ -1,7 +1,12 @@
 const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Booking = require("../models/Booking");
-const { getUtcStartOfToday } = require("../utils/dateUtils");
+const {
+  addCalendarDays,
+  getEventStartInstant,
+  getKolkataDateAndTime,
+  getUpcomingEventFilter,
+} = require("../utils/dateUtils");
 
 const CATEGORIES = ["Concert", "Conference", "Sports", "Theatre"];
 const CREATE_FIELDS = [
@@ -179,6 +184,13 @@ const validateEventId = (id) => {
 
 const createEvent = async (input) => {
   const fields = validateEventFields(input);
+  const eventStart = getEventStartInstant(fields);
+  if (!eventStart) {
+    throw createEventError(400, "Event date and time must be valid");
+  }
+  if (eventStart.getTime() <= Date.now()) {
+    throw createEventError(400, "Event date and time must be in the future");
+  }
   fields.availableSeats = fields.totalSeats;
 
   try {
@@ -278,6 +290,14 @@ const parsePrice = (value, fieldName) => {
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const buildUpcomingEventFilter = (now) => {
+  const { dateKey } = getKolkataDateAndTime(now);
+  return {
+    eventDate: { $gte: dateKey },
+    ...getUpcomingEventFilter(now),
+  };
+};
+
 const buildEventSearchFilter = (query) => {
   const unsupportedField = Object.keys(query).find(
     (field) => !SEARCH_QUERY_FIELDS.has(field)
@@ -286,9 +306,8 @@ const buildEventSearchFilter = (query) => {
     throw createEventError(400, `Unsupported search parameter: ${unsupportedField}`);
   }
 
-  const filter = {
-    eventDate: { $gte: getUtcStartOfToday() },
-  };
+  const now = new Date();
+  const filter = buildUpcomingEventFilter(now);
 
   if (query.eventName !== undefined) {
     if (
@@ -344,7 +363,7 @@ const buildEventSearchFilter = (query) => {
   }
   if (query.endDate !== undefined) {
     endDate = parseSearchDate(query.endDate, "endDate");
-    filter.eventDate.$lte = new Date(endDate.getTime() + 86400000 - 1);
+    filter.eventDate.$lt = addCalendarDays(endDate, 1);
   }
   if (startDate && endDate && startDate > endDate) {
     throw createEventError(400, "startDate must be on or before endDate");
@@ -372,7 +391,7 @@ const buildEventSearchFilter = (query) => {
 };
 
 const listUpcomingEvents = async (query) =>
-  findEvents({ eventDate: { $gte: getUtcStartOfToday() } }, query);
+  findEvents(buildUpcomingEventFilter(new Date()), query);
 
 const searchUpcomingEvents = async (query) =>
   findEvents(buildEventSearchFilter(query), query);

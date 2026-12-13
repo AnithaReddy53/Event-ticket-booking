@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 const request = require("supertest");
 const jwt = require("jsonwebtoken");
-const { getUtcEventStart } = require("../utils/dateUtils");
+const { getEventStartInstant } = require("../utils/dateUtils");
 
 jest.mock("../models/Event", () => ({
   findOneAndUpdate: jest.fn(),
@@ -107,11 +107,12 @@ describe("ticket booking APIs", () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+    jest.useRealTimers();
   });
 
-  test("interprets event time as India Standard Time", () => {
+  test("interprets event time in Asia/Kolkata", () => {
     expect(
-      getUtcEventStart({
+      getEventStartInstant({
         eventDate: new Date("2030-05-15T00:00:00.000Z"),
         eventTime: "19:00",
       })
@@ -119,6 +120,59 @@ describe("ticket booking APIs", () => {
   });
 
   describe("POST /api/events/:id/book", () => {
+    test.each([
+      ["a past date", "2030-05-14", "19:00", 400],
+      ["an earlier time today", "2030-05-15", "13:59", 400],
+      ["the exact start time", "2030-05-15", "14:00", 400],
+      ["a future time today", "2030-05-15", "14:01", 201],
+    ])("handles booking for %s", async (_description, date, time, status) => {
+      jest.useFakeTimers().setSystemTime(new Date("2030-05-15T08:30:00.000Z"));
+      const event = {
+        ...upcomingEvent,
+        eventDate: new Date(`${date}T00:00:00.000Z`),
+        eventTime: time,
+      };
+      Event.findById.mockResolvedValue(event);
+      Event.findOneAndUpdate.mockImplementation(async (filter) => {
+        const isFutureDate =
+          event.eventDate.getTime() > new Date("2030-05-15T00:00:00.000Z").getTime();
+        const isFutureTimeToday =
+          event.eventDate.getTime() ===
+            new Date("2030-05-15T00:00:00.000Z").getTime() &&
+          event.eventTime > "14:00";
+
+        expect(filter.$or).toEqual([
+          { eventDate: { $gt: new Date("2030-05-15T00:00:00.000Z") } },
+          {
+            eventDate: new Date("2030-05-15T00:00:00.000Z"),
+            eventTime: { $gt: "14:00" },
+          },
+        ]);
+
+        if (isFutureDate || isFutureTimeToday) {
+          return { ...event, availableSeats: 9 };
+        }
+        return null;
+      });
+
+      try {
+        const response = await request(app)
+          .post(`/api/events/${eventId}/book`)
+          .set("Authorization", `Bearer ${customerToken}`)
+          .send({ tickets: 1 });
+
+        expect(response.status).toBe(status);
+        if (status === 201) {
+          expect(Booking.create).toHaveBeenCalledTimes(1);
+        } else {
+          expect(Booking.create).not.toHaveBeenCalled();
+          expect(Event.updateOne).not.toHaveBeenCalled();
+        }
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     test("creates a booking, snapshots the price, and returns confirmation", async () => {
       const response = await request(app)
         .post(`/api/events/${eventId}/book`)
@@ -141,7 +195,10 @@ describe("ticket booking APIs", () => {
         {
           _id: eventId,
           availableSeats: { $gte: 2 },
-          eventDate: { $gte: expect.any(Date) },
+          $or: [
+            { eventDate: { $gt: expect.any(Date) } },
+            { eventDate: expect.any(Date), eventTime: { $gt: expect.any(String) } },
+          ],
         },
         { $inc: { availableSeats: -2 } },
         { new: true, session }
@@ -440,6 +497,31 @@ describe("ticket booking APIs", () => {
   });
 
   describe("POST /api/bookings/:id/cancel", () => {
+    test.each([
+      ["before", "2030-05-15T08:29:59.999Z", 200],
+      ["at", "2030-05-15T08:30:00.000Z", 409],
+      ["after", "2030-05-15T08:30:00.001Z", 409],
+    ])("enforces the cancellation cutoff %s the event start", async (_label, now, status) => {
+      jest.spyOn(Date, "now").mockReturnValue(new Date(now).getTime());
+      Event.findById.mockResolvedValue({
+        ...upcomingEvent,
+        eventDate: new Date("2030-05-15T00:00:00.000Z"),
+        eventTime: "14:00",
+      });
+
+      const response = await request(app)
+        .post(`/api/bookings/${bookingId}/cancel`)
+        .set("Authorization", `Bearer ${customerToken}`);
+
+      expect(response.status).toBe(status);
+      if (status === 200) {
+        expect(Event.findOneAndUpdate).toHaveBeenCalledTimes(1);
+      } else {
+        expect(Booking.findOneAndUpdate).not.toHaveBeenCalled();
+        expect(Event.findOneAndUpdate).not.toHaveBeenCalled();
+      }
+    });
+
     test("cancels the confirmed booking and restores its ticket quantity", async () => {
       Event.findOneAndUpdate.mockResolvedValue({
         ...upcomingEvent,
